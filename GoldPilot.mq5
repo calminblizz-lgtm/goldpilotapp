@@ -1,0 +1,149 @@
+#property version "1.00"
+#include <Trade/Trade.mqh>
+
+input double Lot       = 0.01;
+input int    MaxTrades = 3;
+input double BasketTP  = 3.0;
+input double BasketSL  = 3.0;
+input double DailyLoss = 10.0;
+input bool   AllowLive = false;
+input long   Magic     = 772026;
+
+CTrade trade;
+int hFast, hSlow;
+bool running = false;
+datetime nextEntry = 0;
+string status = "Bot is stopped";
+
+int OnInit()
+{
+   if(!AllowLive && AccountInfoInteger(ACCOUNT_TRADE_MODE) != ACCOUNT_TRADE_MODE_DEMO)
+   {
+      Alert("GoldPilot: live account blocked. Test on demo first.");
+      return INIT_FAILED;
+   }
+   hFast = iMA(_Symbol, PERIOD_M5, 9, 0, MODE_EMA, PRICE_CLOSE);
+   hSlow = iMA(_Symbol, PERIOD_M5, 21, 0, MODE_EMA, PRICE_CLOSE);
+   if(hFast == INVALID_HANDLE || hSlow == INVALID_HANDLE) return INIT_FAILED;
+   trade.SetExpertMagicNumber(Magic);
+   trade.SetTypeFillingBySymbol(_Symbol);
+   trade.SetDeviationInPoints(30);
+   Button("gp_start", "START", 10, clrSeaGreen);
+   Button("gp_stop", "STOP", 120, clrFireBrick);
+   Button("gp_close", "CLOSE ALL", 230, clrDimGray);
+   EventSetTimer(1);
+   return INIT_SUCCEEDED;
+}
+
+void OnDeinit(const int reason)
+{
+   EventKillTimer();
+   ObjectsDeleteAll(0, "gp_");
+   Comment("");
+}
+
+void Button(string name, string text, int x, color bg)
+{
+   ObjectCreate(0, name, OBJ_BUTTON, 0, 0, 0);
+   ObjectSetInteger(0, name, OBJPROP_CORNER, CORNER_LEFT_LOWER);
+   ObjectSetInteger(0, name, OBJPROP_XDISTANCE, x);
+   ObjectSetInteger(0, name, OBJPROP_YDISTANCE, 50);
+   ObjectSetInteger(0, name, OBJPROP_XSIZE, 100);
+   ObjectSetInteger(0, name, OBJPROP_YSIZE, 40);
+   ObjectSetInteger(0, name, OBJPROP_BGCOLOR, bg);
+   ObjectSetInteger(0, name, OBJPROP_COLOR, clrWhite);
+   ObjectSetString(0, name, OBJPROP_TEXT, text);
+}
+
+void OnChartEvent(const int id, const long &lparam, const double &dparam, const string &sparam)
+{
+   if(id != CHARTEVENT_OBJECT_CLICK) return;
+   if(sparam == "gp_start") { running = true; status = "Scanning the market"; }
+   if(sparam == "gp_stop")  { running = false; status = "Stopped. Open trades still managed."; }
+   if(sparam == "gp_close") { running = false; CloseAll(); status = "Close all sent"; }
+   ObjectSetInteger(0, sparam, OBJPROP_STATE, false);
+}
+
+bool Mine(int i)
+{
+   return PositionGetTicket(i) > 0 && PositionGetString(POSITION_SYMBOL) == _Symbol
+          && PositionGetInteger(POSITION_MAGIC) == Magic;
+}
+
+void CloseAll()
+{
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+      if(Mine(i)) trade.PositionClose((ulong)PositionGetInteger(POSITION_TICKET));
+}
+
+double TodayClosed()
+{
+   double sum = 0;
+   HistorySelect(iTime(_Symbol, PERIOD_D1, 0), TimeCurrent() + 60);
+   for(int i = HistoryDealsTotal() - 1; i >= 0; i--)
+   {
+      ulong d = HistoryDealGetTicket(i);
+      if(HistoryDealGetInteger(d, DEAL_MAGIC) != Magic || HistoryDealGetString(d, DEAL_SYMBOL) != _Symbol) continue;
+      sum += HistoryDealGetDouble(d, DEAL_PROFIT) + HistoryDealGetDouble(d, DEAL_SWAP)
+             + HistoryDealGetDouble(d, DEAL_COMMISSION);
+   }
+   return sum;
+}
+
+void Open(bool buy)
+{
+   double tickValue = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_VALUE);
+   double tickSize = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);
+   if(tickValue <= 0) return;
+   double dist = BasketSL / MaxTrades / (tickValue * Lot) * tickSize;
+   dist = MathMax(dist, SymbolInfoInteger(_Symbol, SYMBOL_TRADE_STOPS_LEVEL) * _Point);
+   for(int i = 0; i < MaxTrades; i++)
+   {
+      double price = SymbolInfoDouble(_Symbol, buy ? SYMBOL_ASK : SYMBOL_BID);
+      double margin;
+      if(!OrderCalcMargin(buy ? ORDER_TYPE_BUY : ORDER_TYPE_SELL, _Symbol, Lot, price, margin)) break;
+      if(margin > AccountInfoDouble(ACCOUNT_MARGIN_FREE) * 0.5) { status = "Not enough margin"; break; }
+      double sl = NormalizeDouble(buy ? price - dist : price + dist, _Digits);
+      bool sent = buy ? trade.Buy(Lot, _Symbol, price, sl) : trade.Sell(Lot, _Symbol, price, sl);
+      if(!sent || trade.ResultRetcode() != TRADE_RETCODE_DONE)
+      {
+         status = "Order rejected: " + trade.ResultRetcodeDescription();
+         break;
+      }
+   }
+   nextEntry = TimeCurrent() + 60;
+}
+
+void OnTimer()
+{
+   int count = 0;
+   double floating = 0;
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+      if(Mine(i)) { count++; floating += PositionGetDouble(POSITION_PROFIT) + PositionGetDouble(POSITION_SWAP); }
+
+   double day = TodayClosed() + floating;
+   double fast[1], slow[1];
+   bool ready = CopyBuffer(hFast, 0, 1, 1, fast) == 1 && CopyBuffer(hSlow, 0, 1, 1, slow) == 1;
+
+   if(day <= -DailyLoss)
+   {
+      CloseAll();
+      running = false;
+      status = "Daily loss limit reached";
+   }
+   else if(count > 0)
+   {
+      if(floating >= BasketTP || floating <= -BasketSL) CloseAll();
+   }
+   else if(running && ready && TimeCurrent() >= nextEntry)
+   {
+      double o = iOpen(_Symbol, PERIOD_M5, 1), c = iClose(_Symbol, PERIOD_M5, 1);
+      if(fast[0] > slow[0] && c > o) Open(true);
+      else if(fast[0] < slow[0] && c < o) Open(false);
+   }
+
+   Comment("GoldPilot  ", running ? "RUNNING" : "STOPPED", "\n", status,
+           "\nTrades: ", count, "  Floating: ", DoubleToString(floating, 2),
+           "\nToday: ", DoubleToString(day, 2));
+   ChartRedraw();
+}
