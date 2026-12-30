@@ -1,4 +1,4 @@
-#property version "1.10"
+#property version "1.20"
 #include <Trade/Trade.mqh>
 
 input double Lot       = 0.01;
@@ -9,12 +9,16 @@ input double DailyLoss = 10.0;
 input double MinADX    = 22.0;
 input bool   AllowLive = false;
 input long   Magic     = 772026;
+input bool   AutoTune  = true;
+input string TunerURL  = "http://127.0.0.1:8765";
 
 CTrade trade;
 int hFast, hSlow, hH1, hADX;
-bool running = false;
+bool running = false, tunerAllows = true;
 datetime nextEntry = 0;
-string status = "Bot is stopped";
+ulong nextPoll = 0;
+string status = "Bot is stopped", tune = "Tuner: using inputs";
+double curADX, curTP, curSL;
 
 int OnInit()
 {
@@ -23,6 +27,7 @@ int OnInit()
       Alert("GoldPilot: live account blocked. Test on demo first.");
       return INIT_FAILED;
    }
+   curADX = MinADX; curTP = BasketTP; curSL = BasketSL;
    hFast = iMA(_Symbol, PERIOD_M5, 9, 0, MODE_EMA, PRICE_CLOSE);
    hSlow = iMA(_Symbol, PERIOD_M5, 21, 0, MODE_EMA, PRICE_CLOSE);
    hH1 = iMA(_Symbol, PERIOD_H1, 50, 0, MODE_EMA, PRICE_CLOSE);
@@ -68,6 +73,25 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
    ObjectSetInteger(0, sparam, OBJPROP_STATE, false);
 }
 
+// Reads "trade,adx,tp,sl" from the Termux tuner. Values are limited to safe ranges.
+void Poll()
+{
+   char data[], result[];
+   string headers, parts[];
+   int code = WebRequest("GET", TunerURL, "", 3000, data, result, headers);
+   if(code != 200 || StringSplit(CharArrayToString(result), ',', parts) != 4)
+   {
+      tunerAllows = true; curADX = MinADX; curTP = BasketTP; curSL = BasketSL;
+      tune = "Tuner: offline, using inputs";
+      return;
+   }
+   tunerAllows = StringToInteger(parts[0]) == 1;
+   curADX = MathMax(18.0, MathMin(35.0, StringToDouble(parts[1])));
+   curTP = MathMax(2.0, MathMin(6.0, StringToDouble(parts[2])));
+   curSL = MathMax(1.0, MathMin(BasketSL, StringToDouble(parts[3])));
+   tune = StringFormat("Tuner: %s  ADX %.0f  TP %.1f  SL %.1f", tunerAllows ? "TRADE" : "PAUSE", curADX, curTP, curSL);
+}
+
 bool Mine(int i)
 {
    return PositionGetTicket(i) > 0 && PositionGetString(POSITION_SYMBOL) == _Symbol
@@ -101,11 +125,10 @@ int Signal()
    if(CopyBuffer(hFast, 0, 1, 1, fast) != 1 || CopyBuffer(hSlow, 0, 1, 1, slow) != 1) return 0;
    if(CopyBuffer(hH1, 0, 1, 2, h1) != 2 || CopyBuffer(hADX, 0, 1, 1, adx) != 1) return 0;
    if(CopyBuffer(hADX, 1, 1, 1, plus) != 1 || CopyBuffer(hADX, 2, 1, 1, minus) != 1) return 0;
-   if(adx[0] < MinADX) return 0;   // market is ranging
+   if(adx[0] < curADX) return 0;
 
    double o = iOpen(_Symbol, PERIOD_M5, 1), c = iClose(_Symbol, PERIOD_M5, 1);
    double hc = iClose(_Symbol, PERIOD_H1, 1);
-   // h1[0] is the older value, h1[1] the newer one
    if(fast[0] > slow[0] && c > o && plus[0] > minus[0] && hc > h1[1] && h1[1] > h1[0]) return 1;
    if(fast[0] < slow[0] && c < o && minus[0] > plus[0] && hc < h1[1] && h1[1] < h1[0]) return -1;
    return 0;
@@ -116,7 +139,7 @@ void Open(bool buy)
    double tickValue = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_VALUE);
    double tickSize = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);
    if(tickValue <= 0) return;
-   double dist = BasketSL / MaxTrades / (tickValue * Lot) * tickSize;
+   double dist = curSL / MaxTrades / (tickValue * Lot) * tickSize;
    dist = MathMax(dist, SymbolInfoInteger(_Symbol, SYMBOL_TRADE_STOPS_LEVEL) * _Point);
    for(int i = 0; i < MaxTrades; i++)
    {
@@ -142,6 +165,13 @@ void OnTimer()
    for(int i = PositionsTotal() - 1; i >= 0; i--)
       if(Mine(i)) { count++; floating += PositionGetDouble(POSITION_PROFIT) + PositionGetDouble(POSITION_SWAP); }
 
+   // Settings change only between baskets.
+   if(AutoTune && count == 0 && GetTickCount64() >= nextPoll)
+   {
+      Poll();
+      nextPoll = GetTickCount64() + 60000;
+   }
+
    double day = TodayClosed() + floating;
 
    if(day <= -DailyLoss)
@@ -152,15 +182,15 @@ void OnTimer()
    }
    else if(count > 0)
    {
-      if(floating >= BasketTP || floating <= -BasketSL) CloseAll();
+      if(floating >= curTP || floating <= -curSL) CloseAll();
    }
-   else if(running && TimeCurrent() >= nextEntry)
+   else if(running && tunerAllows && TimeCurrent() >= nextEntry)
    {
       int s = Signal();
       if(s != 0) Open(s > 0);
    }
 
-   Comment("GoldPilot  ", running ? "RUNNING" : "STOPPED", "\n", status,
+   Comment("GoldPilot  ", running ? "RUNNING" : "STOPPED", "\n", status, "\n", tune,
            "\nTrades: ", count, "  Floating: ", DoubleToString(floating, 2),
            "\nToday: ", DoubleToString(day, 2));
    ChartRedraw();
