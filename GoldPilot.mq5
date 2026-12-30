@@ -1,4 +1,4 @@
-#property version "1.00"
+#property version "1.10"
 #include <Trade/Trade.mqh>
 
 input double Lot       = 0.01;
@@ -6,11 +6,12 @@ input int    MaxTrades = 3;
 input double BasketTP  = 3.0;
 input double BasketSL  = 3.0;
 input double DailyLoss = 10.0;
+input double MinADX    = 22.0;
 input bool   AllowLive = false;
 input long   Magic     = 772026;
 
 CTrade trade;
-int hFast, hSlow;
+int hFast, hSlow, hH1, hADX;
 bool running = false;
 datetime nextEntry = 0;
 string status = "Bot is stopped";
@@ -24,7 +25,10 @@ int OnInit()
    }
    hFast = iMA(_Symbol, PERIOD_M5, 9, 0, MODE_EMA, PRICE_CLOSE);
    hSlow = iMA(_Symbol, PERIOD_M5, 21, 0, MODE_EMA, PRICE_CLOSE);
-   if(hFast == INVALID_HANDLE || hSlow == INVALID_HANDLE) return INIT_FAILED;
+   hH1 = iMA(_Symbol, PERIOD_H1, 50, 0, MODE_EMA, PRICE_CLOSE);
+   hADX = iADX(_Symbol, PERIOD_M5, 14);
+   if(hFast == INVALID_HANDLE || hSlow == INVALID_HANDLE || hH1 == INVALID_HANDLE || hADX == INVALID_HANDLE)
+      return INIT_FAILED;
    trade.SetExpertMagicNumber(Magic);
    trade.SetTypeFillingBySymbol(_Symbol);
    trade.SetDeviationInPoints(30);
@@ -90,6 +94,23 @@ double TodayClosed()
    return sum;
 }
 
+// 1 = buy, -1 = sell, 0 = wait. All checks use closed candles.
+int Signal()
+{
+   double fast[1], slow[1], h1[2], adx[1], plus[1], minus[1];
+   if(CopyBuffer(hFast, 0, 1, 1, fast) != 1 || CopyBuffer(hSlow, 0, 1, 1, slow) != 1) return 0;
+   if(CopyBuffer(hH1, 0, 1, 2, h1) != 2 || CopyBuffer(hADX, 0, 1, 1, adx) != 1) return 0;
+   if(CopyBuffer(hADX, 1, 1, 1, plus) != 1 || CopyBuffer(hADX, 2, 1, 1, minus) != 1) return 0;
+   if(adx[0] < MinADX) return 0;   // market is ranging
+
+   double o = iOpen(_Symbol, PERIOD_M5, 1), c = iClose(_Symbol, PERIOD_M5, 1);
+   double hc = iClose(_Symbol, PERIOD_H1, 1);
+   // h1[0] is the older value, h1[1] the newer one
+   if(fast[0] > slow[0] && c > o && plus[0] > minus[0] && hc > h1[1] && h1[1] > h1[0]) return 1;
+   if(fast[0] < slow[0] && c < o && minus[0] > plus[0] && hc < h1[1] && h1[1] < h1[0]) return -1;
+   return 0;
+}
+
 void Open(bool buy)
 {
    double tickValue = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_VALUE);
@@ -111,7 +132,7 @@ void Open(bool buy)
          break;
       }
    }
-   nextEntry = TimeCurrent() + 60;
+   nextEntry = TimeCurrent() + PeriodSeconds(PERIOD_M5);
 }
 
 void OnTimer()
@@ -122,8 +143,6 @@ void OnTimer()
       if(Mine(i)) { count++; floating += PositionGetDouble(POSITION_PROFIT) + PositionGetDouble(POSITION_SWAP); }
 
    double day = TodayClosed() + floating;
-   double fast[1], slow[1];
-   bool ready = CopyBuffer(hFast, 0, 1, 1, fast) == 1 && CopyBuffer(hSlow, 0, 1, 1, slow) == 1;
 
    if(day <= -DailyLoss)
    {
@@ -135,11 +154,10 @@ void OnTimer()
    {
       if(floating >= BasketTP || floating <= -BasketSL) CloseAll();
    }
-   else if(running && ready && TimeCurrent() >= nextEntry)
+   else if(running && TimeCurrent() >= nextEntry)
    {
-      double o = iOpen(_Symbol, PERIOD_M5, 1), c = iClose(_Symbol, PERIOD_M5, 1);
-      if(fast[0] > slow[0] && c > o) Open(true);
-      else if(fast[0] < slow[0] && c < o) Open(false);
+      int s = Signal();
+      if(s != 0) Open(s > 0);
    }
 
    Comment("GoldPilot  ", running ? "RUNNING" : "STOPPED", "\n", status,
