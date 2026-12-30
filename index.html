@@ -1,0 +1,43 @@
+<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>GoldPilot</title>
+<style>
+body{font-family:system-ui,sans-serif;background:#0e1726;color:#e8eef7;max-width:420px;margin:auto;padding:16px;text-align:center}
+section{background:#18243a;border-radius:14px;padding:14px;margin:12px 0}
+input,select,button{box-sizing:border-box;width:100%;padding:12px;margin:4px 0;border-radius:8px;border:0;font-size:16px}
+button{background:#19c6a7;color:#06221c;font-weight:700}.red{background:#c94b5a;color:#fff}.row{display:flex;gap:8px}.row>*{flex:1}
+#radar{display:none;width:110px;height:110px;margin:10px auto;border-radius:50%;border:2px solid #4c8dff;background:conic-gradient(#4c8dff88,transparent 90deg);animation:s 2s linear infinite}
+@keyframes s{to{transform:rotate(360deg)}}
+.chip{background:#22314d;border-radius:8px;padding:8px;font-size:13px}
+</style>
+<h2>GoldPilot</h2>
+<input id="pin" type="password" placeholder="PIN shown on the PC">
+<section><small>ACCOUNT STATUS</small><h3 id="conn">Not connected</h3>
+<div class="row"><button onclick="api('start')">Start bot</button><button class="red" onclick="api('stop')">Stop bot</button></div>
+<p id="msg"></p><div id="radar"></div>
+<div class="row"><div class="chip">Market scan<br><b id="scan">Off</b></div><div class="chip">Stop loss<br><b>On</b></div><div class="chip">Trend score<br><b id="score">0</b></div></div>
+<p id="nums"></p><button class="red" onclick="api('close')">Close all trades</button></section>
+<section><b>MT5 ACCOUNT</b>
+<select><option>Exness</option></select>
+<input id="login" inputmode="numeric" placeholder="Login">
+<input id="password" type="password" placeholder="Trading password">
+<input id="server" placeholder="Server, e.g. Exness-MT5Trial9">
+<p>Account type: <b id="type">-</b></p>
+<button onclick="api('connect',{login:$('login').value,password:$('password').value,server:$('server').value})">Connect</button>
+<button class="red" onclick="api('remove')">Remove account</button></section>
+<script>
+const $=id=>document.getElementById(id);
+async function api(a,body){
+  const r=await fetch('/api/'+a,{method:a=='status'?'GET':'POST',headers:{'X-Pin':$('pin').value,'Content-Type':'application/json'},body:body&&JSON.stringify(body)});
+  const d=await r.json();
+  if(a!='status'){if(d.error)alert(d.error);if(a=='connect')$('password').value=''}
+  return d}
+setInterval(async()=>{if(!$('pin').value)return;
+  try{const d=await api('status');
+  $('conn').textContent=d.error||(d.connected?'● CONNECTED':'Not connected');
+  $('msg').textContent=d.msg||'';
+  $('radar').style.display=d.running?'block':'none';
+  $('scan').textContent=d.running?'Live':'Off';
+  $('score').textContent=d.score||0;
+  $('type').textContent=d.account||'-';
+  $('nums').textContent=d.balance!==undefined?`Balance ${d.balance.toFixed(2)} · Equity ${d.equity.toFixed(2)} · Trades ${d.trades} · Today ${d.day_pnl.toFixed(2)}`:''
+  }catch(e){$('conn').textContent='PC not reachable'}},2000);
+</script>
