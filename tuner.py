@@ -7,17 +7,29 @@ import websockets
 URL = "wss://api.derivws.com/trading/v1/options/ws/public"
 SPREAD = 0.30          # gold price units; set to what your chart shows
 USD_PER_MOVE = 3.0     # 3 trades x 0.01 lot: a 1.00 move = 3 USD
+WANTED = 6000          # M5 candles to test on
 latest = {"text": "0,22,3,3", "at": 0}
 
 async def fetch():
+    """The server limits each reply, so walk backwards in batches."""
+    bars, end = {}, "latest"
     async with websockets.connect(URL, max_size=None) as ws:
-        await ws.send(json.dumps({"ticks_history": "frxXAUUSD", "style": "candles",
-                                  "granularity": 300, "count": 5000, "end": "latest"}))
-        r = json.loads(await asyncio.wait_for(ws.recv(), 30))
-    if "error" in r:
-        raise RuntimeError(r["error"]["message"])
-    return [(int(c["epoch"]), float(c["open"]), float(c["high"]), float(c["low"]), float(c["close"]))
-            for c in r["candles"]][:-1]   # drop the unfinished candle
+        for _ in range(20):
+            await ws.send(json.dumps({"ticks_history": "frxXAUUSD", "style": "candles",
+                                      "granularity": 300, "count": 1000, "end": end}))
+            r = json.loads(await asyncio.wait_for(ws.recv(), 30))
+            if "error" in r:
+                if bars:
+                    break
+                raise RuntimeError(r["error"]["message"])
+            before = len(bars)
+            for c in r.get("candles", []):
+                bars[int(c["epoch"])] = (int(c["epoch"]), float(c["open"]), float(c["high"]),
+                                         float(c["low"]), float(c["close"]))
+            if len(bars) >= WANTED or len(bars) == before:
+                break
+            end = str(min(bars) - 1)
+    return [bars[k] for k in sorted(bars)][:-1]   # drop the unfinished candle
 
 def ema(values, n):
     out, k = [values[0]], 2 / (n + 1)
@@ -89,12 +101,12 @@ def tune(bars):
                 if n >= 20 and (best is None or net > best[0]):
                     best = (net, a, tp, sl)
     if not best:
-        return "0,22,3,3", "Too few trades to judge: pausing"
+        return "0,22,3,3", f"Too few trades to judge from {len(bars)} candles: pausing"
     _, a, tp, sl = best
     net, wins, n = test(bars, sigs, cut, len(bars), a, tp, sl)   # candles the search never saw
     ok = best[0] > 0 and net > 0 and n >= 8
-    note = (f"ADX {a} TP {tp} SL {sl} | train {best[0]:.1f} USD | check {net:.1f} USD, "
-            f"{n} trades, win {100 * wins / max(n, 1):.0f}% | {'TRADE' if ok else 'PAUSE'}")
+    note = (f"{len(bars)} candles | ADX {a} TP {tp} SL {sl} | train {best[0]:.1f} USD | "
+            f"check {net:.1f} USD, {n} trades, win {100 * wins / max(n, 1):.0f}% | {'TRADE' if ok else 'PAUSE'}")
     return f"{int(ok)},{a},{tp},{sl}", note
 
 class Handler(BaseHTTPRequestHandler):
