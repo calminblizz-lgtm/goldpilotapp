@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Termux tuner for GoldPilot: replays the EA rules on recent M5 gold candles and serves the best settings."""
-import asyncio, json, threading, time
+"""Termux tuner for GoldPilot: learns settings by evolving them on recent M5 gold candles, then serves them."""
+import asyncio, json, os, random, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import websockets
 
@@ -8,6 +8,7 @@ URL = "wss://api.derivws.com/trading/v1/options/ws/public"
 SPREAD = 0.30          # gold price units; set to what your chart shows
 USD_PER_MOVE = 3.0     # 3 trades x 0.01 lot: a 1.00 move = 3 USD
 WANTED = 6000          # M5 candles to test on
+MEMORY = "tuner_memory.json"
 latest = {"text": "0,22,3,3", "at": 0}
 
 async def fetch():
@@ -91,21 +92,48 @@ def test(bars, sigs, lo, hi, min_adx, tp, sl):
             break
     return net, wins, count
 
+def clean(adx, tp, sl):
+    """Keeps settings inside the limits the EA accepts."""
+    return (round(max(18, min(35, adx))), round(max(2, min(6, tp)), 1), round(max(1, min(3, sl)), 1))
+
+def score(bars, sigs, cut, key):
+    """Judges three separate periods, so one lucky stretch cannot win."""
+    third = cut // 3
+    parts = [test(bars, sigs, i * third, (i + 1) * third, *key) for i in range(3)]
+    if sum(p[2] for p in parts) < 20:
+        return float("-inf")
+    nets = [p[0] for p in parts]
+    return min(nets) + sum(nets) / 3
+
+def recall():
+    try:
+        with open(MEMORY) as f:
+            return [clean(*k) for k in json.load(f)]
+    except (OSError, ValueError, TypeError):
+        return []
+
 def tune(bars):
     sigs, cut = signals(bars), int(len(bars) * 0.7)
-    best = None
-    for a in (18, 22, 26, 30, 35):
-        for tp in (2, 3, 4, 6):
-            for sl in (1.5, 2, 3):
-                net, _, n = test(bars, sigs, 0, cut, a, tp, sl)
-                if n >= 20 and (best is None or net > best[0]):
-                    best = (net, a, tp, sl)
-    if not best:
+    seen = {}
+    pool = recall() + [clean(random.uniform(18, 35), random.uniform(2, 6), random.uniform(1, 3))
+                       for _ in range(40)]
+    for _ in range(8):   # keep the best, mutate them, repeat
+        for k in pool:
+            if k not in seen:
+                seen[k] = score(bars, sigs, cut, k)
+        top = sorted(seen, key=seen.get, reverse=True)[:10]
+        pool = [clean(a + random.gauss(0, 2), t + random.gauss(0, .5), s + random.gauss(0, .3))
+                for a, t, s in top for _ in range(3)]
+    best = max(seen, key=seen.get)
+    if seen[best] == float("-inf"):
         return "0,22,3,3", f"Too few trades to judge from {len(bars)} candles: pausing"
-    _, a, tp, sl = best
-    net, wins, n = test(bars, sigs, cut, len(bars), a, tp, sl)   # candles the search never saw
-    ok = best[0] > 0 and net > 0 and n >= 8
-    note = (f"{len(bars)} candles | ADX {a} TP {tp} SL {sl} | train {best[0]:.1f} USD | "
+    with open(MEMORY, "w") as f:
+        json.dump(sorted(seen, key=seen.get, reverse=True)[:5], f)
+    a, tp, sl = best
+    train = test(bars, sigs, 0, cut, *best)[0]
+    net, wins, n = test(bars, sigs, cut, len(bars), *best)   # candles the search never saw
+    ok = train > 0 and net > 0 and n >= 8
+    note = (f"{len(bars)} candles | {len(seen)} settings | ADX {a} TP {tp} SL {sl} | train {train:.1f} USD | "
             f"check {net:.1f} USD, {n} trades, win {100 * wins / max(n, 1):.0f}% | {'TRADE' if ok else 'PAUSE'}")
     return f"{int(ok)},{a},{tp},{sl}", note
 
